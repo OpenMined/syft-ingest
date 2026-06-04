@@ -43,6 +43,14 @@ _MAX_TIMESTAMP = 4102444800
 _HTTP_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
+def _int_or_none(value: Any) -> int | None:
+    """Best-effort int cast; returns None for missing/non-numeric values."""
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _find_meta_post_files(directory: Path) -> list[Path]:
     return sorted(directory.glob("**/posts/profile_posts_*.json"))
 
@@ -500,6 +508,17 @@ def _build_brightdata_content_item(
                 "url": post_url,
             },
             "post_representation": post_representation,
+            # Engagement — BrightData fields mapped to legacy keys + canonical block
+            "likes": post.get("likes"),
+            "num_comments": post.get("num_comments"),
+            "num_shares": post.get("num_shares"),
+            "video_view_count": post.get("video_view_count"),
+            "engagement": {
+                "likes": _int_or_none(post.get("likes")),
+                "comments": _int_or_none(post.get("num_comments")),
+                "views": _int_or_none(post.get("video_view_count")),
+                "shares": _int_or_none(post.get("num_shares")),
+            },
         },
     )
 
