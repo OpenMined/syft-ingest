@@ -450,6 +450,12 @@ class YtDlpFetcher:
                         "Could not parse upload date {date}", date=upload_date_str
                     )
 
+            def _int_or_none(v: Any) -> int | None:
+                try:
+                    return int(v) if v is not None else None
+                except (TypeError, ValueError):
+                    return None
+
             # Build metadata dict with rich video fields
             metadata = {
                 "source_id": source_id,
@@ -468,6 +474,12 @@ class YtDlpFetcher:
                 "availability": info.get("availability"),
                 "live_status": info.get("live_status"),
                 "age_limit": info.get("age_limit"),
+                "engagement": {
+                    "likes": _int_or_none(like_count),
+                    "comments": _int_or_none(info.get("comment_count")),
+                    "views": _int_or_none(view_count),
+                    "shares": None,
+                },
             }
 
             # Extract captions/subtitles with timestamps.

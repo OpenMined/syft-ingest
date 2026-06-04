@@ -613,7 +613,9 @@ def test_parse_instagram_posts_response(brightdata_fetcher):
     assert items[0].text == "Great photo"
     assert items[0].author == "testuser"
     assert items[0].metadata["likes"] == 100
-    assert items[0].metadata["comments"] == 5
+    assert items[0].metadata["num_comments"] == 5
+    assert items[0].metadata["engagement"]["likes"] == 100
+    assert items[0].metadata["engagement"]["comments"] == 5
     assert items[0].published_at is not None
     assert items[0].source_type == SourceType.INSTAGRAM
 
@@ -2036,3 +2038,106 @@ def test_typed_errors_reexported_from_top_level():
     # And the __all__ entries match the export.
     assert "FetchBotChallengeError" in si.__all__
     assert "FetchScrapeFailedError" in si.__all__
+
+
+# ---------------------------------------------------------------------------
+# Canonical engagement block tests
+# ---------------------------------------------------------------------------
+
+
+def test_ig_search_scraper_has_canonical_engagement(brightdata_fetcher):
+    """Search-scraper format posts include metadata.engagement with normalized keys."""
+    raw_data = [
+        {
+            "post_id": "eng-001",
+            "description": "Great skincare find!",
+            "user_posted": "tribeny",
+            "likes": 1394,
+            "num_comments": 40,
+            "video_view_count": 5000,
+            "date_posted": "2026-05-20T00:00:00Z",
+            "url": "https://instagram.com/p/DYj0KCDzPar",
+        }
+    ]
+    items = brightdata_fetcher._parse_response(raw_data, "instagram")
+    assert len(items) == 1
+    eng = items[0].metadata.get("engagement", {})
+    assert eng["likes"] == 1394
+    assert eng["comments"] == 40
+    assert eng["views"] == 5000
+    assert eng["shares"] is None
+
+
+def test_ig_legacy_format_has_canonical_engagement(brightdata_fetcher):
+    """Legacy profiles_trigger format also produces metadata.engagement."""
+    raw_data = [
+        {
+            "account": "testuser",
+            "posts": [
+                {
+                    "id": "legacy-1",
+                    "caption": "Test",
+                    "likes": 500,
+                    "comments": 20,
+                    "datetime": "2026-01-01T12:00:00Z",
+                    "url": "https://instagram.com/p/x",
+                }
+            ],
+        }
+    ]
+    items = brightdata_fetcher._parse_response(raw_data, "instagram")
+    eng = items[0].metadata.get("engagement", {})
+    assert eng["likes"] == 500
+    assert eng["comments"] == 20
+    assert eng["shares"] is None
+
+
+def test_facebook_has_canonical_engagement_including_shares(brightdata_fetcher):
+    """Facebook posts include shares in metadata.engagement."""
+    raw_data = [
+        {
+            "post_id": "fb-1",
+            "content": "Test post",
+            "date_posted": "2026-01-01T00:00:00Z",
+            "page_name": "Author",
+            "url": "https://facebook.com/post/1",
+            "likes": 300,
+            "num_comments": 15,
+            "num_shares": 8,
+            "video_view_count": 2000,
+        }
+    ]
+    items = brightdata_fetcher._parse_response(raw_data, "facebook")
+    eng = items[0].metadata.get("engagement", {})
+    assert eng["likes"] == 300
+    assert eng["comments"] == 15
+    assert eng["shares"] == 8
+    assert eng["views"] == 2000
+
+
+def test_canonical_engagement_null_vs_zero(brightdata_fetcher):
+    """Missing engagement fields are None (not 0) to distinguish from real zeros."""
+    raw_data = [
+        {
+            "post_id": "null-test",
+            "description": "Post with no engagement data",
+            "user_posted": "testuser",
+            # no likes, no num_comments keys
+            "date_posted": "2026-01-01T00:00:00Z",
+            "url": "https://instagram.com/p/null",
+        }
+    ]
+    items = brightdata_fetcher._parse_response(raw_data, "instagram")
+    eng = items[0].metadata.get("engagement", {})
+    assert eng["likes"] is None
+    assert eng["comments"] is None
+
+
+def test_canonical_engagement_helper_directly():
+    """_canonical_engagement handles int conversion and None passthrough."""
+    fetcher = BrightDataFetcher(token="dummy")
+    eng = fetcher._canonical_engagement(likes=100, comments=5, views=None, shares=0)
+    assert eng["likes"] == 100
+    assert eng["comments"] == 5
+    assert eng["views"] is None
+    assert eng["shares"] == 0

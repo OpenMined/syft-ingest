@@ -285,3 +285,114 @@ def test_build_embedding_contract_clip_family():
 )
 def test_normalize_embedding_backend_aliases(input_val, expected):
     assert normalize_embedding_backend(input_val) == expected
+
+
+# ---------------------------------------------------------------------------
+# 11. Sparse vector support tests
+# ---------------------------------------------------------------------------
+
+
+def test_qdrant_destination_accepts_sparse_fields():
+    """QdrantDestination accepts sparse_vector_name and sparse_model fields."""
+    from syft_ingest.core.ingest import QdrantDestination
+
+    dest = QdrantDestination(
+        collection_name="test-collection",
+        sparse_vector_name="sparse-bm25",
+        sparse_model="Qdrant/bm25",
+    )
+    assert dest.sparse_vector_name == "sparse-bm25"
+    assert dest.sparse_model == "Qdrant/bm25"
+
+
+def test_qdrant_destination_sparse_defaults_to_none():
+    """Sparse fields default to None — backward compatible with existing usage."""
+    from syft_ingest.core.ingest import QdrantDestination
+
+    dest = QdrantDestination(collection_name="test-collection")
+    assert dest.sparse_vector_name is None
+    assert dest.sparse_model is None
+
+
+def test_build_sparse_embedder_raises_on_missing_fastembed(monkeypatch):
+    """build_sparse_embedder raises MissingDependencyError when fastembed is absent."""
+    import builtins
+    import importlib
+
+    from syft_ingest.core.ingest import MissingDependencyError, build_sparse_embedder
+
+    real_import = builtins.__import__
+
+    def mock_import(name, *args, **kwargs):
+        if name == "fastembed":
+            raise ImportError("no module named fastembed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", mock_import)
+    with pytest.raises(MissingDependencyError, match="fastembed"):
+        build_sparse_embedder("Qdrant/bm25")
+
+
+def test_ingest_jsonl_creates_hybrid_collection(tmp_path):
+    """When sparse_vector_name is set, create_collection receives sparse_vectors_config
+    and upserted points carry both an unnamed dense vector and a named sparse vector."""
+    import json
+    import numpy as np
+    from unittest.mock import MagicMock, patch
+
+    from syft_ingest.core.ingest import (
+        ChunkingSpec,
+        EmbeddingSpec,
+        QdrantDestination,
+        ingest_jsonl,
+    )
+
+    jsonl = tmp_path / "docs.jsonl"
+    jsonl.write_text(
+        json.dumps({"text": "strobe cream review", "title": "Strobe Cream", "url": "https://example.com/1"})
+        + "\n"
+    )
+
+    mock_client = MagicMock()
+    mock_client.get_collections.return_value.collections = []
+
+    class _FakeSparseEmb:
+        indices = np.array([1, 42, 99])
+        values = np.array([0.5, 0.3, 0.8])
+
+    fake_sparse_embedder = MagicMock()
+    fake_sparse_embedder.embed.return_value = [_FakeSparseEmb()]
+
+    mock_dense_embedder = MagicMock()
+    # embed() is called twice: once for the sample vector, once per doc.
+    # Use side_effect so each call gets a fresh iterator.
+    mock_dense_embedder.embed.side_effect = lambda texts: iter([np.ones(4)] * len(texts))
+
+    with (
+        patch("syft_ingest.core.ingest._create_qdrant_client", return_value=(mock_client, MagicMock(), MagicMock())),
+        patch("syft_ingest.core.ingest.build_text_embedder", return_value=mock_dense_embedder),
+        patch("syft_ingest.core.ingest.build_sparse_embedder", return_value=fake_sparse_embedder),
+    ):
+        ingest_jsonl(
+            str(jsonl),
+            destination=QdrantDestination(
+                collection_name="test-hybrid",
+                sparse_vector_name="sparse-bm25",
+                sparse_model="Qdrant/bm25",
+            ),
+            embedding=EmbeddingSpec(backend="fastembed", model="BAAI/bge-small-en-v1.5"),
+            chunking=ChunkingSpec(chunk_size=10000, chunk_overlap=0, min_chunk_size=0),
+        )
+
+    # Collection was created with sparse_vectors_config containing the named sparse field
+    create_kwargs = mock_client.create_collection.call_args[1]
+    assert "sparse_vectors_config" in create_kwargs
+    assert "sparse-bm25" in create_kwargs["sparse_vectors_config"]
+
+    # Upserted points carry a dict vector with unnamed dense ("") and sparse ("sparse-bm25")
+    upsert_points = mock_client.upsert.call_args[1]["points"]
+    assert len(upsert_points) > 0
+    point_vector = upsert_points[0].vector
+    assert isinstance(point_vector, dict)
+    assert "" in point_vector
+    assert "sparse-bm25" in point_vector
