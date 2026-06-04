@@ -84,6 +84,8 @@ class QdrantDestination(BaseModel, frozen=True):
     timeout: float = Field(default=60.0, gt=0)
     batch_size: int = Field(default=500, gt=0)
     reset_collection: bool = False
+    sparse_vector_name: str | None = None  # e.g. "sparse-bm25"; enables hybrid ingestion
+    sparse_model: str | None = None        # e.g. "Qdrant/bm25"
 
 
 class IngestReport(BaseModel, frozen=True):
@@ -217,6 +219,31 @@ def _import_qdrant():
             "qdrant-client is required for Qdrant ingestion. Install with: `uv sync --extra qdrant`"
         ) from exc
     return QdrantClient, Distance, PointStruct, VectorParams
+
+
+def _import_qdrant_sparse():
+    try:
+        from qdrant_client.http.models import (
+            SparseIndexParams,
+            SparseVector,
+            SparseVectorParams,
+        )
+    except ImportError as exc:  # pragma: no cover - dependency failure
+        raise MissingDependencyError(
+            "qdrant-client ≥1.9 is required for sparse vectors. Install with: `uv sync --extra qdrant`"
+        ) from exc
+    return SparseVector, SparseVectorParams, SparseIndexParams
+
+
+def build_sparse_embedder(model_name: str) -> Any:
+    """Return a FastEmbed SparseTextEmbedding instance for BM25/SPLADE sparse encoding."""
+    try:
+        from fastembed import SparseTextEmbedding
+    except ImportError as exc:  # pragma: no cover
+        raise MissingDependencyError(
+            "fastembed is required for sparse embedding. Install with: `uv sync --extra rag`"
+        ) from exc
+    return SparseTextEmbedding(model_name=model_name)
 
 
 def _merge_embedding_contract(
@@ -544,6 +571,11 @@ def _create_qdrant_client(destination: QdrantDestination):
     return QdrantClient(**kwargs), Distance, VectorParams
 
 
+def _embed_sparse_batch(sparse_embedder: Any, texts: list[str]) -> list[Any]:
+    """Embed a batch of texts with a sparse embedder, returning SparseEmbedding objects."""
+    return list(sparse_embedder.embed(texts))
+
+
 # ---------------------------------------------------------------------------
 # Core ingest pipeline
 # ---------------------------------------------------------------------------
@@ -567,6 +599,13 @@ def _ingest_docs(
         embedding_dim=len(sample_vector),
     )
 
+    use_sparse = bool(destination.sparse_vector_name and destination.sparse_model)
+    sparse_embedder = None
+    sparse_name = destination.sparse_vector_name or "sparse"
+    if use_sparse:
+        sparse_embedder = build_sparse_embedder(destination.sparse_model)  # type: ignore[arg-type]
+        SparseVector, SparseVectorParams, SparseIndexParams = _import_qdrant_sparse()
+
     client, Distance, VectorParams = _create_qdrant_client(destination)
     existing = [c.name for c in client.get_collections().collections]
     if destination.reset_collection and destination.collection_name in existing:
@@ -579,23 +618,47 @@ def _ingest_docs(
             embedding_contract,
         )
     if destination.collection_name not in existing:
-        client.create_collection(
-            collection_name=destination.collection_name,
-            vectors_config=VectorParams(
+        create_kwargs: dict[str, Any] = {
+            "collection_name": destination.collection_name,
+            "vectors_config": VectorParams(
                 size=len(sample_vector), distance=Distance.COSINE
             ),
-        )
+        }
+        if use_sparse:
+            create_kwargs["sparse_vectors_config"] = {
+                sparse_name: SparseVectorParams(  # type: ignore[name-defined]
+                    index=SparseIndexParams(on_disk=False)  # type: ignore[name-defined]
+                )
+            }
+        client.create_collection(**create_kwargs)
 
     # Chunking happens in to_rag(), not here.
     rag_docs = to_rag(docs, chunking)
 
+    # Pre-compute sparse embeddings in batch when enabled.
+    sparse_vecs: list[Any] = []
+    if use_sparse and sparse_embedder is not None:
+        texts_for_sparse = [doc.text for doc in rag_docs]
+        sparse_vecs = _embed_sparse_batch(sparse_embedder, texts_for_sparse)
+
     points: list[dict[str, Any]] = []
-    for doc in rag_docs:
+    for idx, doc in enumerate(rag_docs):
         vectors = list(embedder.embed([doc.text]))
         if not vectors:
             continue
         vector = vectors[0]
         vector = vector.tolist() if hasattr(vector, "tolist") else list(vector)
+
+        if use_sparse and idx < len(sparse_vecs):
+            sp = sparse_vecs[idx]
+            indices = sp.indices.tolist() if hasattr(sp.indices, "tolist") else list(sp.indices)
+            values = sp.values.tolist() if hasattr(sp.values, "tolist") else list(sp.values)
+            point_vector: Any = {
+                "": vector,
+                sparse_name: SparseVector(indices=indices, values=values),  # type: ignore[name-defined]
+            }
+        else:
+            point_vector = vector
 
         payload = dict(doc.payload)
         _merge_embedding_contract(payload, embedding_contract)
@@ -605,7 +668,7 @@ def _ingest_docs(
         chunk_index = payload.get("chunk_index", 0)
         stable_key = f"{raw_doc_id}::{chunk_index}::{chunk_hash}"
         point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, stable_key))
-        points.append({"id": point_id, "vector": vector, "payload": payload})
+        points.append({"id": point_id, "vector": point_vector, "payload": payload})
 
     point_ids = _upsert_qdrant_points(client, destination, points)
     return IngestReport(

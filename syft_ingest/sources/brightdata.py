@@ -1023,6 +1023,33 @@ class BrightDataFetcher:
         except (ValueError, AttributeError):
             return None
 
+    @staticmethod
+    def _canonical_engagement(
+        *,
+        likes: Any = None,
+        comments: Any = None,
+        views: Any = None,
+        shares: Any = None,
+    ) -> dict[str, int | None]:
+        """Build a normalized engagement dict; only populate fields the platform exposes.
+
+        Null ≠ 0: a missing metric stays None so readers can distinguish
+        "platform doesn't publish this" from "genuinely zero engagement".
+        """
+        def _int_or_none(v: Any) -> int | None:
+            try:
+                return int(v) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        block: dict[str, int | None] = {
+            "likes": _int_or_none(likes),
+            "comments": _int_or_none(comments),
+            "views": _int_or_none(views),
+            "shares": _int_or_none(shares),
+        }
+        return block
+
     def _parse_instagram_response(
         self, raw_data: dict[str, Any] | list[dict[str, Any]]
     ) -> list[ContentItem]:
@@ -1056,8 +1083,14 @@ class BrightDataFetcher:
                                 published_at=self._parse_date(post.get("datetime")),
                                 metadata={
                                     "likes": post.get("likes"),
-                                    "comments": post.get("comments"),
+                                    "num_comments": post.get("comments"),
+                                    "video_view_count": post.get("video_view_count"),
                                     "content_type": post.get("content_type"),
+                                    "engagement": self._canonical_engagement(
+                                        likes=post.get("likes"),
+                                        comments=post.get("comments"),
+                                        views=post.get("video_view_count"),
+                                    ),
                                 },
                                 raw_data=post,
                             )
@@ -1083,6 +1116,11 @@ class BrightDataFetcher:
                                 "num_comments": entry.get("num_comments"),
                                 "content_type": entry.get("content_type"),
                                 "photos": entry.get("photos", []),
+                                "engagement": self._canonical_engagement(
+                                    likes=entry.get("likes"),
+                                    comments=entry.get("num_comments"),
+                                    views=entry.get("video_view_count"),
+                                ),
                             },
                             raw_data=entry,
                         )
@@ -1126,6 +1164,12 @@ class BrightDataFetcher:
                             "num_shares": post.get("num_shares"),
                             "post_type": post.get("post_type"),
                             "video_view_count": post.get("video_view_count"),
+                            "engagement": self._canonical_engagement(
+                                likes=post.get("likes"),
+                                comments=post.get("num_comments"),
+                                views=post.get("video_view_count"),
+                                shares=post.get("num_shares"),
+                            ),
                         },
                         raw_data=post,
                     )
