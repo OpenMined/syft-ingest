@@ -424,7 +424,7 @@ def _doc_from_record(obj: dict[str, Any]) -> _Doc | None:
     metadata = obj.get("metadata", {})
     metadata = metadata if isinstance(metadata, dict) else {}
     payload = {
-        "source": obj.get("source", metadata.get("source")),
+        "source": obj.get("source") or metadata.get("source") or "unknown",
         "source_type": obj.get("source_type", metadata.get("source_type")),
         "author": obj.get("author", metadata.get("author")),
         "title": obj.get("title", metadata.get("title")),
@@ -469,7 +469,7 @@ def _iter_docs_from_corpus(corpus: Corpus) -> list[_Doc]:
     for item in corpus.all_items():
         metadata = dict(item.metadata or {})
         payload = {
-            "source": metadata.get("source"),
+            "source": metadata.get("source") or "unknown",
             "source_type": metadata.get("source_type"),
             "author": item.author,
             "title": item.title,
